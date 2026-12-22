@@ -1,0 +1,404 @@
+<!doctype html>
+<!-- csvjoincheck のスタイルを一部使用。
+MIT License
+
+Copyright (c) 2026 kawahara-dev
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>ZIP名札｜ZIP内のファイル名をWindows向けに点検</title>
+<style>
+:root { color-scheme: light; font: 16px/1.6 system-ui, sans-serif; color: #19313b; background: #f1f6f6; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 1100px; margin: auto; padding: clamp(16px, 4vw, 44px); }
+h1 { margin: 0; font-size: clamp(1.8rem, 5vw, 2.8rem); }
+h2, h3 { margin: 0 0 12px; }
+header { margin-bottom: 24px; }
+header p { margin: 6px 0; }
+.notice { border-left: 4px solid #14786d; padding: 8px 12px; background: #e2f1ee; }
+.inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 16px; }
+.card { background: white; border: 1px solid #cfdddd; border-radius: 12px; padding: 18px; min-width: 0; }
+.drop { border: 2px dashed #83a6a8; border-radius: 8px; padding: 12px; margin: 10px 0; }
+.drop.active { background: #d5efea; border-color: #086d61; }
+input[type=file] { display: block; max-width: 100%; }
+select, button, textarea { font: inherit; }
+select, button { padding: 5px 10px; border: 1px solid #7d9d9f; border-radius: 6px; background: white; color: inherit; max-width: 100%; }
+button { cursor: pointer; }
+button:disabled { opacity: .55; cursor: default; }
+.primary { background: #086d61; color: white; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 16px 0; }
+.actions select { min-width: 0; }
+.status { white-space: break-spaces; overflow-wrap: anywhere; }
+section,article{margin:16px 0;overflow-wrap:anywhere}
+input,textarea{font:inherit;padding:6px;border:1px solid #789;border-radius:5px}
+textarea{width:100%} article{border-top:1px solid #cfdddd;padding-top:12px;white-space:break-spaces}
+strong,h3{color:#086d61} #error,#warning{color:#983713}
+small{display:block;margin-top:8px} .drop{display:block;cursor:pointer;background:#f6fbfb}
+</style></head>
+<body><main>
+<header><h1>ZIP名札｜ZIP内のファイル名をWindows向けに点検</h1>
+<p>送付前に、予約名・禁止文字・長すぎるパス・名前の衝突候補を確認します。</p>
+<p class="notice">このブラウザ内だけで処理します。外部送信・自動保存はありません。ファイル本体は展開・検証しません。</p></header>
+<div class="inputs">
+<div class="card"><b>ZIPファイル</b><label class="drop" id="drop">ここに1件ドロップ、または選択<input type="file" multiple id="pick"></label>
+<div class="status" id="selected">未選択</div><div id="warning" role="alert"></div>
+<small>100 MiBまで・中央ディレクトリ8 MiBまで・10,000項目まで<br>ZIP64、分割、暗号化、自己解凍形式は対象外です。</small></div>
+<div class="card"><label><b>展開先の長さ</b> <input size="5" id="dest" inputmode="numeric" value="3"></label>
+<p>末尾の区切りを含む絶対パスの長さを半角数字で指定します（3～259、UTF-16コード単位）。</p>
+例　C:\ は3、C:\out\ は7
+<div id="error" role="alert"></div></div></div>
+<div class="actions"><button class="primary" id="run" disabled>点検する</button><b id="status" role="status"></b></div>
+<div id="result" hidden>
+<div class="actions"><button id="copy">Markdownをコピー</button><button id="save">Markdownを保存</button><span id="message" role="status"></span></div>
+<textarea id="manual" aria-label="手動コピー用" readonly hidden rows="8"></textarea>
+<div id="output"></div></div>
+</main><script>
+'use strict'
+const labels={
+ INVALID_UTF8:'UTF-8指定の名前が不正',CONFLICTING_UNICODE_PATH:'Unicode名が競合',
+ INVALID_UNICODE_PATH:'無効なUnicode追加情報',UNDECLARED_UTF8:'UTF-8と暫定判断',
+ UNKNOWN_ENCODING:'文字コード不明',NAME_LIMIT:'名前が4096バイト超',REPLACEMENT_CHAR:'置換文字を含む',
+ PATH_FORM:'パス形式が不正',FORBIDDEN_CHAR:'禁止文字',TRAILING_CHAR:'末尾に空白またはピリオド',
+ RESERVED_NAME:'予約名',LONG_COMPONENT:'構成要素が255単位超',LONG_PATH:'終端込み260単位超',
+ EXACT_DUPLICATE:'同一パスの重複',CASE_COLLISION:'大小文字による衝突',FILE_DIRECTORY_COLLISION:'ファイルとフォルダーの衝突'
+}
+const codes=Object.keys(labels), collisions=codes.slice(-3)
+class FormatError extends Error{}
+function check(ok,msg,n){if(!ok)throw new FormatError((n?'エントリ '+n+'　':'')+msg)}
+async function read(file,start,end){
+ const bytes=new Uint8Array(await file.slice(start,end).arrayBuffer())
+ if(bytes.length!==end-start)throw Error()
+ const v=new DataView(bytes.buffer)
+ return {bytes,w:i=>v.getUint16(i,true),d:i=>v.getUint32(i,true)}
+}
+async function central(file,t,i,base){
+ const w=k=>t.w(i+k), d=k=>t.d(i+k), pos=base+i
+ const count=w(10),len=d(12),start=d(16),zip64='ZIP64は対象外です'
+ if(pos>=20){
+  const locator=i>=20?t.d(i-20):(await read(file,pos-20,pos)).d(0)
+  check(locator!==0x07064b50,zip64)
+ }
+ check(![4,6,8,10].some(k=>w(k)===65535)&&![len,start].includes(0xffffffff),zip64)
+ check(!w(4)&&!w(6)&&w(8)===count,'分割ZIPは対象外です')
+ check(count<=10000,'項目数が10,000件を超えています')
+ check(len<=8388608,'中央ディレクトリが8 MiBを超えています')
+ check(start+len===pos,'中央ディレクトリの範囲が不正です')
+ check(len>=46*count,'中央ディレクトリの件数と長さが不一致です')
+ const c=await read(file,start,pos),rows=[]
+ let p=0,min=Infinity,minEntry
+ for(let n=1;n<=count;n++){
+  const u=k=>c.w(p+k),l=k=>c.d(p+k),test=(ok,msg)=>check(ok,msg,n)
+  test(p+46<=len,'中央ヘッダー不足・件数不一致')
+  test(l(0)===0x02014b50,'中央ヘッダー署名が不正です')
+  test(![18,22,42].some(k=>l(k)===0xffffffff)&&u(34)!==65535,zip64)
+  test(!u(34),'分割ZIPです')
+  const flags=u(8),offset=l(42)
+  test(!(flags&8192),'中央ディレクトリ暗号化')
+  test(!(flags&65),'項目暗号化')
+  test(offset+30<=start,'ローカル位置が範囲外です')
+  if(offset<min){min=offset;minEntry=n}
+  const a=p+46,b=a+u(28),e=b+u(30),next=e+u(32),extra=[]
+  test(next<=len,'名前・追加情報・コメントが範囲外です')
+  for(let j=b;j<e;){
+   test(j+4<=e,'追加フィールドのヘッダー不足')
+   const id=c.w(j),end=j+4+c.w(j+2)
+   test(end<=e,'追加フィールドの値が範囲外です')
+   test(id!==1,zip64)
+   if(id===0x7075)extra.push(c.bytes.subarray(j+4,end))
+   j=end
+  }
+  rows.push({entry:n,raw:c.bytes.subarray(a,b),extra,flags,dir:!!(l(38)&16)||(c.bytes[p+5]===3&&l(38)>>>28===4)})
+  p=next
+ }
+ check(p===len,'中央ディレクトリの件数不一致・余剰データ')
+ check((count?min:start)===0,'先頭付加データは対象外です',minEntry)
+ return rows
+}
+async function parse(file){
+ check(file.size<=104857600,'ZIPが100 MiBを超えています')
+ const base=Math.max(0,file.size-65557),t=await read(file,base,file.size),ends=[]
+ for(let i=t.bytes.length-22;i>=0;i--)
+  if(t.d(i)===0x06054b50&&i+22+t.w(i+20)===t.bytes.length)ends.push(i)
+ check(ends.length,'ZIPの終端レコードが見つかりません')
+ check(ends.length<=8,'EOCD候補が8件を超えています')
+ let rows,first,valid=0
+ for(const i of ends){
+  try{rows=await central(file,t,i,base);valid++}
+  catch(err){if(!(err instanceof FormatError))throw err;first??=err}
+ }
+ if(!valid)throw first
+ check(valid===1,'有効な終端レコードが複数あり曖昧です')
+ return rows
+}
+function crc(bytes){
+ let x=-1
+ for(const b of bytes){x^=b;for(let i=0;i<8;i++)x=(x>>>1)^((x&1)?0xedb88320:0)}
+ return ~x>>>0
+}
+const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
+function decode(bytes){try{return decoder.decode(bytes)}catch{return null}}
+function resolveName({raw,flags,extra},add){
+ if(raw.length>4096)return add('NAME_LIMIT')
+ if(flags&2048){
+  const name=decode(raw)
+  return name===null?add('INVALID_UTF8'):[name,'utf8Flag']
+ }
+ const names=new Map(),sum=crc(raw)
+ for(const f of extra){
+  const name=f.length>5&&f[0]===1&&new DataView(f.buffer,f.byteOffset).getUint32(1,true)===sum?decode(f.subarray(5)):null
+  if(name===null)add('INVALID_UNICODE_PATH')
+  else names.set(name,f.length-5)
+ }
+ if(names.size>1)return add('CONFLICTING_UNICODE_PATH')
+ for(const [name,size] of names)return size>4096?add('NAME_LIMIT'):[name,'unicodePath']
+ const name=decode(raw)
+ if(name===null)return add('UNKNOWN_ENCODING')
+ if(raw.every(b=>b<128))return [name,'ascii']
+ add('UNDECLARED_UTF8')
+ return [name,'assumedUtf8']
+}
+const point=c=>'U+'+c.codePointAt(0).toString(16).toUpperCase().padStart(4,'0')
+function inspect(row,destinationUnits){
+ const {entry,raw}=row,issues=new Map()
+ function add(code,detail){
+  if(!issues.has(code))issues.set(code,[])
+  if(detail)issues.get(code).push(detail)
+ }
+ const [path=null,encoding=null]=resolveName(row,add)||[]
+ const item={entry,path,kind:null,encoding}
+ if(path===null){
+  item.nameBytes=raw.length
+  item.hexPrefix=Array.from(raw.subarray(0,32),b=>b.toString(16).padStart(2,'0')).join(' ')
+ }else{
+  if(path.includes('\ufffd'))add('REPLACEMENT_CHAR')
+  item.kind=row.dir||path.endsWith('/')?'directory':'file'
+  const rel=path.replace(/\/$/,'')
+  rel.split('/').forEach((value,i)=>{
+   const part={component:i+1,value},dot=value==='.'||value==='..'
+   if(!value||dot||(!i&&/^[A-Za-z]:/.test(value)))
+    add('PATH_FORM',{...part,reasons:[!value?'空要素':dot?'相対参照':'ドライブ指定']})
+   const bad=value.match(/[<>:"\\|?*\x00-\x1f]/g)
+   if(bad)add('FORBIDDEN_CHAR',{...part,codePoints:bad.map(point)})
+   if(!dot&&/[ .]$/.test(value))add('TRAILING_CHAR',{...part,codePoints:[point(value.at(-1))]})
+   if(/^(CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³])$/i.test(value.split('.',1)[0].replace(/ +$/,'')))
+    add('RESERVED_NAME',{...part,reasons:['デバイス予約名']})
+   if(value.length>255)add('LONG_COMPONENT',{...part,units:value.length})
+  })
+  const relativeUnits=rel.length,totalUnits=relativeUnits+destinationUnits+1
+  if(!issues.has('PATH_FORM')&&totalUnits>260)add('LONG_PATH',{relativeUnits,destinationUnits,totalUnits})
+ }
+ item.findings=codes.filter(c=>issues.has(c)).map(code=>({code,details:issues.get(code)}))
+ return item
+}
+const cmp=(a,b)=>a<b?-1:a>b?1:0
+function groups(items){
+ // 同じ親を通る項目だけを次の階層へ送る。単独の枝は探索不要。
+ const stack=[{prefix:'',rows:[]}],out=[]
+ for(const {entry,path,kind,findings} of items){
+  if(path===null||findings.some(f=>f.code==='PATH_FORM'))continue
+  stack[0].rows.push({entry,path:path.replace(/\/$/,''),kind,start:0})
+ }
+ while(stack.length){
+  const {prefix,rows}=stack.pop(),nodes=new Map()
+  for(const r of rows){
+   const end=r.path.indexOf('/',r.start),s=r.path.slice(r.start,end<0?undefined:end),k=s.toUpperCase()
+   if(!nodes.has(k))nodes.set(k,{variants:new Map(),exact:new Map(),files:[],directories:[],children:[]})
+   const node=nodes.get(k)
+   if(!node.variants.has(s))node.variants.set(s,r.entry)
+   if(end>=0){r.start=end+1;node.children.push(r)}
+   else{
+    if(!node.exact.has(r.path))node.exact.set(r.path,[])
+    node.exact.get(r.path).push(r.entry)
+    ;(r.kind==='file'?node.files:node.directories).push(r.entry)
+   }
+  }
+  for(const [k,{variants,exact,files,directories,children}] of nodes){
+   const key=prefix+k,firstDescendant=children[0]?.entry??null
+   for(const [path,entries] of exact)if(entries.length>1)out.push([0,entries[0],{key,path,entries}])
+   if(variants.size>1)out.push([1,variants.values().next().value,{key,variants:Array.from(variants,([spelling,entry])=>({spelling,entry}))}])
+   if(files.length&&(directories.length||firstDescendant))
+    out.push([2,Math.min(files[0],directories[0]??Infinity,firstDescendant??Infinity),{key,files,directories,firstDescendant}])
+   if(children.length>1)stack.push({prefix:key+'/',rows:children})
+  }
+ }
+ return out.sort((a,b)=>a[0]-b[0]||a[1]-b[1]||cmp(a[2].key,b[2].key)||cmp(a[2].path,b[2].path))
+  .map(([type,,data])=>({code:collisions[type],...data}))
+}
+async function analyze(file,destinationUnits){
+ const conditions={fileName:file.name,sizeBytes:file.size,destinationUnits,source:'centralDirectory',caseComparison:'toUpperCase'}
+ const items=(await parse(file)).map(row=>inspect(row,destinationUnits))
+ const names=items.filter(r=>r.findings.length),hits=groups(items)
+ const counts=Object.fromEntries(codes.map(c=>[c,0]))
+ for(const r of names)for(const f of r.findings)counts[f.code]++
+ for(const h of hits)counts[h.code]++
+ const entries=items.length,unchecked=items.filter(r=>r.path===null).length
+ const summary={entries,decoded:entries-unchecked,assumedUtf8:counts.UNDECLARED_UTF8,unchecked,counts}
+ return {conditions,summary,items,names,hits}
+}
+const caution='実際の展開可否は展開先・ソフトに依存します。未点検の名前は衝突比較から除くため、見落としがあり得ます。'
+const json=x=>JSON.stringify(x).replace(/[\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,c=>'\\u'+point(c).slice(2))
+function block(rows){
+ if(!rows.length)return 'なし'
+ const body=rows.map(json).join('\n')
+ let n=3
+ for(const m of body.matchAll(/\x60+/g))n=Math.max(n,m[0].length+1)
+ const fence=String.fromCharCode(96).repeat(n)
+ return fence+'json\n'+body+'\n'+fence
+}
+function markdown({conditions,summary,names,hits}){
+ return ['# ZIP内のWindowsファイル名点検レポート','## 点検条件',block([conditions]),caution,'## 集計',block([summary]),'## 名前別の所見',block(names),'## 衝突候補',block(hits)].join('\n\n')+'\n'
+}
+const $=id=>document.getElementById(id)
+function put(parent,tag,text=''){
+ const el=document.createElement(tag)
+ el.textContent=text
+ parent.append(el)
+ return el
+}
+function pages(parent,list,render){
+ if(!list.length)return put(parent,'p','なし')
+ const nav=put(parent,'div'),body=put(parent,'div')
+ nav.className='actions'
+ const prev=put(nav,'button','前の50件'),range=put(nav,'span'),next=put(nav,'button','次の50件')
+ let start=0
+ function draw(){
+  body.replaceChildren()
+  prev.disabled=!start
+  next.disabled=start+50>=list.length
+  range.textContent=(start+1)+'～'+Math.min(start+50,list.length)+' / '+list.length+'件'
+  list.slice(start,start+50).forEach(x=>render(body,x))
+ }
+ prev.onclick=()=>{start-=50;draw()}
+ next.onclick=()=>{start+=50;draw()}
+ if(list.length<=50)nav.remove()
+ draw()
+}
+function showItem(parent,r,detail){
+ const a=put(parent,'article')
+ put(a,'strong','#'+r.entry+'　'+(r.path===null?'未点検':(r.kind==='file'?'ファイル':'フォルダー')+' / '+r.encoding))
+ put(a,'div',r.path===null?r.nameBytes+' バイト　'+r.hexPrefix:json(r.path))
+ if(detail)for(const {code,details} of r.findings){
+  put(a,'b',labels[code]+'　'+code)
+  for(const d of details)put(a,'div',d.component?
+   '第'+d.component+'要素 '+json(d.value)+'　'+(d.reasons||d.codePoints||[d.units+'単位']).join('、'):
+   '相対長 '+d.relativeUnits+' ＋ 展開先 '+d.destinationUnits+' ＋ 終端 1 ＝ '+d.totalUnits)
+ }
+}
+function showHit(parent,h){
+ const a=put(parent,'article')
+ put(a,'strong',labels[h.code]+'　'+h.code)
+ put(a,'div','比較キー '+json(h.key))
+ if(h.path!==undefined)put(a,'div','パス '+json(h.path))
+ const evidence=h.entries?.map(n=>'#'+n)||h.variants?.map(v=>json(v.spelling)+'　#'+v.entry)||
+ [...h.files.map(n=>'ファイル #'+n),...h.directories.map(n=>'フォルダー #'+n),...(h.firstDescendant?['最初の子孫 #'+h.firstDescendant]:[])]
+ pages(a,evidence,(body,line)=>put(body,'div',line))
+}
+function display({conditions:c,summary:s,names,hits,items}){
+ function section(title){
+  const el=put($('output'),'section')
+  el.className='card'
+  put(el,'h2',title)
+  return el
+ }
+ const top=section('点検条件と集計')
+ put(top,'div',json(c.fileName)+'　'+c.sizeBytes+' バイト　展開先長 '+c.destinationUnits+'　中央ディレクトリのみ　大小文字比較 toUpperCase').className='status'
+ put(top,'p',caution)
+ put(top,'strong','総項目 '+s.entries+'　復号済み '+s.decoded+'（うち暫定UTF-8 '+s.assumedUtf8+'）　未点検 '+s.unchecked)
+ if(!names.length&&!hits.length)put(top,'h3',s.entries?'指定条件で指摘なし':'項目0件')
+ for(const group of [false,true]){
+  const stats=codes.filter(k=>collisions.includes(k)===group&&s.counts[k]).map(k=>labels[k]+' '+s.counts[k])
+  put(top,'p',(group?'衝突（グループ）':'名前別（項目）')+'　'+(stats.join(' ／ ')||'なし'))
+ }
+ pages(section('名前別の所見'),names,(p,r)=>showItem(p,r,true))
+ pages(section('衝突候補'),hits,showHit)
+ pages(section('全項目一覧'),items,(p,r)=>showItem(p,r,false))
+}
+let file,version=0,busy=false,report=''
+function reset(){
+ version++
+ busy=false
+ report=''
+ $('status').textContent=$('message').textContent=$('manual').value=''
+ $('manual').hidden=$('result').hidden=true
+ $('output').replaceChildren()
+ const v=$('dest').value,valid=/^[0-9]+$/.test(v)&&+v>=3&&+v<=259
+ $('error').textContent=valid?'':'3～259の半角整数を入力してください。'
+ $('run').disabled=!file||!valid
+}
+function choose(files){
+ if(!files.length)return
+ $('warning').textContent=files.length>1?'1件ずつ指定してください。':''
+ if(files.length!==1)return
+ file=files[0]
+ $('selected').textContent=json(file.name)+'　'+file.size+' バイト'
+ reset()
+}
+$('pick').onchange=e=>{choose(e.target.files);e.target.value=''}
+document.ondragover=e=>{e.preventDefault();$('drop').classList.add('active')}
+document.ondragleave=()=>$('drop').classList.remove('active')
+document.ondrop=e=>{e.preventDefault();document.ondragleave();choose(e.dataTransfer.files)}
+$('dest').oninput=reset
+$('run').onclick=async()=>{
+ if(busy||$('run').disabled)return
+ reset()
+ const id=version
+ busy=$('run').disabled=true
+ $('status').textContent='点検中…'
+ try{
+  const data=await analyze(file,+$('dest').value)
+  if(id!==version)return
+  report=markdown(data)
+  display(data)
+  $('result').hidden=false
+  $('status').textContent='点検完了'+(data.summary.unchecked?'（一部の名前は未点検）':'')
+ }catch(err){
+  if(id!==version)return
+  reset()
+  $('status').textContent='点検中止　'+(err instanceof FormatError?err.message:'読み取りまたは処理に失敗しました')
+ }finally{if(id===version)busy=$('run').disabled=false}
+}
+$('copy').onclick=async()=>{
+ const id=version
+ try{
+  await navigator.clipboard.writeText(report)
+  if(id===version)$('message').textContent='コピーしました'
+ }catch{
+  if(id!==version)return
+  $('message').textContent='下の欄から手動でコピーしてください'
+  $('manual').value=report
+  $('manual').hidden=false
+  $('manual').select()
+ }
+}
+$('save').onclick=()=>{
+ const a=document.createElement('a')
+ a.href=URL.createObjectURL(new Blob([report],{type:'text/markdown;charset=utf-8'}))
+ a.download='zip-filename-check-report.md'
+ a.click()
+ setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+}
+reset()
+</script><footer data-maru-crosslinks style="margin:32px auto 0;max-width:880px;padding:14px 16px;border-top:1px solid #ccc;font-size:13px;line-height:1.7;color:#555;font-family:system-ui,-apple-system,'Hiragino Kaku Gothic ProN',sans-serif;">他の無料ツール：<a href="https://kawahara-dev.github.io/csvdiff/">CSV差分チェッカー</a>／<a href="https://kawahara-dev.github.io/csvjoincheck/">CSV結合キー事前点検</a>／<a href="https://kawahara-dev.github.io/delivercheck/">納品仕様チェッカー</a>／<a href="https://kawahara-dev.github.io/liczip/">ライセンス混入ZIPチェッカー</a>／<a href="https://kawahara-dev.github.io/loganonymizer/">ログ匿名化</a>／<a href="https://kawahara-dev.github.io/dummydata/">ダミーテストデータ生成</a>／<a href="https://github.com/kawahara-dev/sitecheck">sitecheck（GitHub）</a></footer>
+</body></html>
