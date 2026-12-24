@@ -40,14 +40,16 @@ header p { margin: 6px 0; }
 .notice { border-left: 4px solid #14786d; padding: 8px 12px; background: #e2f1ee; }
 .inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 16px; }
 .card { background: white; border: 1px solid #cfdddd; border-radius: 12px; padding: 18px; min-width: 0; }
-.drop { border: 2px dashed #83a6a8; border-radius: 8px; padding: 12px; margin: 10px 0; }
+.drop { border: 2px dashed #5f7f81; border-radius: 8px; padding: 12px; margin: 10px 0; }
 .drop.active { background: #d5efea; border-color: #086d61; }
 input[type=file] { display: block; max-width: 100%; }
 select, button, textarea { font: inherit; }
-select, button { padding: 5px 10px; border: 1px solid #7d9d9f; border-radius: 6px; background: white; color: inherit; max-width: 100%; }
+select, button { padding: 5px 10px; border: 1px solid #5f7f81; border-radius: 6px; background: white; color: inherit; max-width: 100%; }
 button { cursor: pointer; }
 button:disabled { opacity: .55; cursor: default; }
 .primary { background: #086d61; color: white; }
+:focus-visible { outline: 3px solid #0b57d0; outline-offset: 2px; }
+button[aria-disabled=true] { color: #5c6f75; border-style: dashed; cursor: default; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 16px 0; }
 .actions select { min-width: 0; }
 .status { white-space: break-spaces; overflow-wrap: anywhere; }
@@ -62,12 +64,12 @@ small{display:block;margin-top:8px} .drop{display:block;cursor:pointer;backgroun
 <p>送付前に、予約名・禁止文字・長すぎるパス・名前の衝突候補を確認します。</p>
 <p class="notice">このブラウザ内だけで処理します。外部送信・自動保存はありません。ファイル本体は展開・検証しません。</p></header>
 <div class="inputs">
-<div class="card"><b>ZIPファイル</b><label class="drop" id="drop">ここに1件ドロップ、または選択<input type="file" multiple id="pick"></label>
-<div class="status" id="selected">未選択</div><div id="warning" role="alert"></div>
-<small>100 MiBまで・中央ディレクトリ8 MiBまで・10,000項目まで<br>ZIP64、分割、暗号化、自己解凍形式は対象外です。</small></div>
-<div class="card"><label><b>展開先の長さ</b> <input size="5" id="dest" inputmode="numeric" value="3"></label>
-<p>末尾の区切りを含む絶対パスの長さを半角数字で指定します（3～259、UTF-16コード単位）。</p>
-例　C:\ は3、C:\out\ は7
+<div class="card"><b id="pickName">ZIPファイル</b><label class="drop" id="drop"><span id="pickHow">ここに1件ドロップ、または選択</span><input type="file" multiple id="pick" aria-labelledby="pickName pickHow" aria-describedby="selected limits"></label>
+<div class="status" id="selected" role="status">未選択</div><div id="warning" role="alert"></div>
+<small id="limits">100 MiBまで・中央ディレクトリ8 MiBまで・10,000項目まで<br>ZIP64、分割、暗号化、自己解凍形式は対象外です。</small></div>
+<div class="card"><label><b>展開先の長さ</b> <input size="5" id="dest" inputmode="numeric" value="3" aria-describedby="destHelp error"></label>
+<div id="destHelp"><p>末尾の区切りを含む絶対パスの長さを半角数字で指定します（3～259、UTF-16コード単位）。</p>
+例　C:\ は3、C:\out\ は7</div>
 <div id="error" role="alert"></div></div></div>
 <div class="actions"><button class="primary" id="run" disabled>点検する</button><b id="status" role="status"></b></div>
 <div id="result" hidden>
@@ -277,21 +279,24 @@ function put(parent,tag,text=''){
  parent.append(el)
  return el
 }
-function pages(parent,list,render){
+function pages(parent,list,render,name){
  if(!list.length)return put(parent,'p','なし')
  const nav=put(parent,'div'),body=put(parent,'div')
  nav.className='actions'
+ nav.role='group'
+ nav.ariaLabel=name+'のページ送り'
  const prev=put(nav,'button','前の50件'),range=put(nav,'span'),next=put(nav,'button','次の50件')
+ range.role='status'
  let start=0
  function draw(){
   body.replaceChildren()
-  prev.disabled=!start
-  next.disabled=start+50>=list.length
+  prev.ariaDisabled=!start
+  next.ariaDisabled=start+50>=list.length
   range.textContent=(start+1)+'～'+Math.min(start+50,list.length)+' / '+list.length+'件'
   list.slice(start,start+50).forEach(x=>render(body,x))
  }
- prev.onclick=()=>{start-=50;draw()}
- next.onclick=()=>{start+=50;draw()}
+ prev.onclick=()=>{if(start){start-=50;draw()}}
+ next.onclick=()=>{if(start+50<list.length){start+=50;draw()}}
  if(list.length<=50)nav.remove()
  draw()
 }
@@ -313,7 +318,7 @@ function showHit(parent,h){
  if(h.path!==undefined)put(a,'div','パス '+json(h.path))
  const evidence=h.entries?.map(n=>'#'+n)||h.variants?.map(v=>json(v.spelling)+'　#'+v.entry)||
  [...h.files.map(n=>'ファイル #'+n),...h.directories.map(n=>'フォルダー #'+n),...(h.firstDescendant?['最初の子孫 #'+h.firstDescendant]:[])]
- pages(a,evidence,(body,line)=>put(body,'div',line))
+ pages(a,evidence,(body,line)=>put(body,'div',line),labels[h.code]+' '+json(h.key))
 }
 function display({conditions:c,summary:s,names,hits,items}){
  function section(title){
@@ -331,9 +336,9 @@ function display({conditions:c,summary:s,names,hits,items}){
   const stats=codes.filter(k=>collisions.includes(k)===group&&s.counts[k]).map(k=>labels[k]+' '+s.counts[k])
   put(top,'p',(group?'衝突（グループ）':'名前別（項目）')+'　'+(stats.join(' ／ ')||'なし'))
  }
- pages(section('名前別の所見'),names,(p,r)=>showItem(p,r,true))
- pages(section('衝突候補'),hits,showHit)
- pages(section('全項目一覧'),items,(p,r)=>showItem(p,r,false))
+ pages(section('名前別の所見'),names,(p,r)=>showItem(p,r,true),'名前別の所見')
+ pages(section('衝突候補'),hits,showHit,'衝突候補')
+ pages(section('全項目一覧'),items,(p,r)=>showItem(p,r,false),'全項目一覧')
 }
 let file,version=0,busy=false,report=''
 function reset(){
@@ -345,6 +350,7 @@ function reset(){
  $('output').replaceChildren()
  const v=$('dest').value,valid=/^[0-9]+$/.test(v)&&+v>=3&&+v<=259
  $('error').textContent=valid?'':'3～259の半角整数を入力してください。'
+ $('dest').ariaInvalid=!valid
  $('run').disabled=!file||!valid
 }
 function choose(files){
@@ -355,16 +361,26 @@ function choose(files){
  $('selected').textContent=json(file.name)+'　'+file.size+' バイト'
  reset()
 }
-$('pick').onchange=e=>{choose(e.target.files);e.target.value=''}
+// 欄の表示を、保持中のファイルに合わせる
+function syncPick(){
+ const d=new DataTransfer()
+ if(file)d.items.add(file)
+ $('pick').files=d.files
+}
+// 開く直前に空にする（同じファイルの再選択でもchangeを起こすため）
+$('pick').onclick=()=>{$('pick').value=''}
+$('pick').onchange=()=>{choose($('pick').files);syncPick()}
+$('pick').oncancel=syncPick
+window.onpageshow=syncPick
 document.ondragover=e=>{e.preventDefault();$('drop').classList.add('active')}
 document.ondragleave=()=>$('drop').classList.remove('active')
-document.ondrop=e=>{e.preventDefault();document.ondragleave();choose(e.dataTransfer.files)}
+document.ondrop=e=>{e.preventDefault();document.ondragleave();choose(e.dataTransfer.files);syncPick()}
 $('dest').oninput=reset
 $('run').onclick=async()=>{
  if(busy||$('run').disabled)return
  reset()
  const id=version
- busy=$('run').disabled=true
+ busy=true
  $('status').textContent='点検中…'
  try{
   const data=await analyze(file,+$('dest').value)
@@ -377,7 +393,7 @@ $('run').onclick=async()=>{
   if(id!==version)return
   reset()
   $('status').textContent='点検中止　'+(err instanceof FormatError?err.message:'読み取りまたは処理に失敗しました')
- }finally{if(id===version)busy=$('run').disabled=false}
+ }finally{if(id===version)busy=false}
 }
 $('copy').onclick=async()=>{
  const id=version
